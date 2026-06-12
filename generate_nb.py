@@ -1,0 +1,260 @@
+import json
+import os
+
+notebook = {
+    "cells": [
+        {
+            "cell_type": "markdown",
+            "metadata": {},
+            "source": [
+                "# ECG Dream Visualizer: Multi-Dataset Cloud ML Pipeline\n",
+                "\n",
+                "This notebook automates the preprocessing of the **WESAD** (Wearable Stress Affect Detection) and **DREAMER** datasets, extracting statistical HRV features and training highly accurate **XGBoost classifiers on a T4 GPU**. \n",
+                "\n",
+                "### Setup Instructions:\n",
+                "1. **WESAD**: In Kaggle, click 'Add Data' -> 'WESAD Wearable Stress Affect Detection'.\n",
+                "2. **DREAMER**: Since DREAMER is ethically controlled, upload your local `DREAMER.mat` file as a private dataset named `dreamer-mat`.\n",
+                "3. **Accelerator**: Turn on the Kaggle T4 GPU (Settings -> Accelerator -> T4 x2)."
+            ]
+        },
+        {
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": [
+                "!pip install neurokit2 xgboost pandas numpy scipy scikit-learn seaborn matplotlib imbalanced-learn"
+            ]
+        },
+        {
+            "cell_type": "markdown",
+            "metadata": {},
+            "source": [
+                "### 1. WESAD Stress Extraction\n",
+                "Using sliding 30-second windows and Neurokit2 to extract HRV metrics mapped to Stress / Amusement states."
+            ]
+        },
+        {
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": [
+                "import os\n",
+                "import pickle\n",
+                "import pandas as pd\n",
+                "import numpy as np\n",
+                "import neurokit2 as nk\n",
+                "\n",
+                "def process_wesad_cloud(base_dir='/kaggle/input/wesad-wearable-stress-affect-detection-dataset/WESAD'):\n",
+                "    print(f\"Loading WESAD from {base_dir}...\")\n",
+                "    records = []\n",
+                "    fs = 700 \n",
+                "    \n",
+                "    if not os.path.exists(base_dir):\n",
+                "        print(f\"Directory {base_dir} not found. Please attach the dataset.\")\n",
+                "        return pd.DataFrame()\n",
+                "        \n",
+                "    subjects = [d for d in os.listdir(base_dir) if d.startswith('S') and os.path.isdir(os.path.join(base_dir, d))]\n",
+                "    print(f\"Found {len(subjects)} subjects.\")\n",
+                "    \n",
+                "    for subject in subjects:\n",
+                "        pkl_path = os.path.join(base_dir, subject, f\"{subject}.pkl\")\n",
+                "        if not os.path.exists(pkl_path): continue\n",
+                "            \n",
+                "        print(f\"Processing {subject}...\")\n",
+                "        try:\n",
+                "            with open(pkl_path, 'rb') as f:\n",
+                "                data = pickle.load(f, encoding='latin1')\n",
+                "                \n",
+                "            ecg_data = data['signal']['chest']['ECG'].flatten()\n",
+                "            labels = data['label'].flatten() \n",
+                "            \n",
+                "            epoch_samples = int(30 * fs)\n",
+                "            for epoch in range(len(ecg_data) // epoch_samples):\n",
+                "                start_idx, end_idx = epoch * epoch_samples, (epoch + 1) * epoch_samples\n",
+                "                \n",
+                "                label_epoch = list(labels[start_idx:end_idx])\n",
+                "                dominant_label = max(set(label_epoch), key=label_epoch.count)\n",
+                "                \n",
+                "                # 0=transient, 1=baseline, 2=stress, 3=amusement, 4=meditation\n",
+                "                if dominant_label == 0: continue\n",
+                "                \n",
+                "                ecg_epoch = ecg_data[start_idx:end_idx]\n",
+                "                ecg_clean = nk.ecg_clean(ecg_epoch, sampling_rate=fs, method='neurokit')\n",
+                "                _, info = nk.ecg_peaks(ecg_clean, sampling_rate=fs)\n",
+                "                rpeaks = info['ECG_R_Peaks']\n",
+                "                \n",
+                "                if len(rpeaks) < 2: continue\n",
+                "                \n",
+                "                rr = np.diff(rpeaks) / fs * 1000\n",
+                "                rmssd = np.sqrt(np.mean(np.diff(rr)**2))\n",
+                "                sdnn = np.std(rr, ddof=1)\n",
+                "                \n",
+                "                records.append({\n",
+                "                    'Subject': subject,\n",
+                "                    'MeanRR': np.mean(rr), \n",
+                "                    'SDNN': sdnn, \n",
+                "                    'RMSSD': rmssd,\n",
+                "                    'LF_HF': sdnn / rmssd if rmssd > 0 else 1.0,\n",
+                "                    'Stress_Label': dominant_label\n",
+                "                })\n",
+                "        except Exception as e: print(f\"Error: {e}\")\n",
+                "    \n",
+                "    df = pd.DataFrame(records)\n",
+                "    print(f\"\\nExtracted {len(df)} epochs from WESAD.\")\n",
+                "    return df\n",
+                "\n",
+                "df_wesad = process_wesad_cloud()"
+            ]
+        },
+        {
+            "cell_type": "markdown",
+            "metadata": {},
+            "source": [
+                "### 2. DREAMER Emotion Extraction\n",
+                "Parsing the MATLAB structs to map HRV indices to Valence and Arousal."
+            ]
+        },
+        {
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": [
+                "import scipy.io\n",
+                "\n",
+                "def process_dreamer_cloud(mat_path='/kaggle/input/dreamer-mat/DREAMER.mat'):\n",
+                "    print(f\"Loading DREAMER from {mat_path}...\")\n",
+                "    if not os.path.exists(mat_path):\n",
+                "        print(\"DREAMER file not found. Ensure you uploaded it as 'dreamer-mat'.\")\n",
+                "        return pd.DataFrame()\n",
+                "    \n",
+                "    mat = scipy.io.loadmat(mat_path)\n",
+                "    data = mat['DREAMER'][0, 0]['Data'][0]\n",
+                "    records = []\n",
+                "    fs = 256\n",
+                "    \n",
+                "    for p_idx, participant in enumerate(data):\n",
+                "        valences = participant['ScoreValence'].flatten()\n",
+                "        arousals = participant['ScoreArousal'].flatten()\n",
+                "        \n",
+                "        ecg_root = participant['ECG']\n",
+                "        stimuli = ecg_root['stimuli'][0,0] if 'stimuli' in ecg_root.dtype.names else ecg_root[0,0]['stimuli'][0,0]\n",
+                "        \n",
+                "        for t_idx, (v, a) in enumerate(zip(valences, arousals)):\n",
+                "            ecg_data = stimuli[t_idx][:, 0].flatten()\n",
+                "            \n",
+                "            epoch_samples = int(30 * fs)\n",
+                "            for epoch in range(len(ecg_data) // epoch_samples):\n",
+                "                start, end = epoch * epoch_samples, (epoch + 1) * epoch_samples\n",
+                "                try:\n",
+                "                    _, info = nk.ecg_peaks(nk.ecg_clean(ecg_data[start:end], fs), fs)\n",
+                "                    rpeaks = info['ECG_R_Peaks']\n",
+                "                    \n",
+                "                    if len(rpeaks) < 2: continue\n",
+                "                    rr = np.diff(rpeaks) / fs * 1000\n",
+                "                    rmssd = np.sqrt(np.mean(np.diff(rr)**2))\n",
+                "                    records.append({\n",
+                "                        'Participant': p_idx+1,\n",
+                "                        'MeanRR': np.mean(rr),\n",
+                "                        'SDNN': np.std(rr, ddof=1),\n",
+                "                        'RMSSD': rmssd,\n",
+                "                        'Valence': v,\n",
+                "                        'Arousal': a\n",
+                "                    })\n",
+                "                except:\n",
+                "                    pass\n",
+                "                    \n",
+                "    df = pd.DataFrame(records)\n",
+                "    print(f\"\\nExtracted {len(df)} epochs from DREAMER.\")\n",
+                "    return df\n",
+                "\n",
+                "df_dreamer = process_dreamer_cloud()"
+            ]
+        },
+        {
+            "cell_type": "markdown",
+            "metadata": {},
+            "source": [
+                "### 3. GPU-Accelerated ML Training (XGBoost)\n",
+                "Applying Kaggle standards: StandardScaler + SMOTE (handling class imbalance) + XGBoost running on CUDA."
+            ]
+        },
+        {
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": [
+                "import xgboost as xgb\n",
+                "from sklearn.model_selection import train_test_split\n",
+                "from sklearn.preprocessing import StandardScaler\n",
+                "from sklearn.metrics import classification_report\n",
+                "from imblearn.over_sampling import SMOTE\n",
+                "import joblib\n",
+                "\n",
+                "def train_xgboost_gpu(X, y, model_name):\n",
+                "    if X.empty: return\n",
+                "    \n",
+                "    print(f\"\\n--- Training {model_name} ---\")\n",
+                "    scaler = StandardScaler()\n",
+                "    X_scaled = scaler.fit_transform(X)\n",
+                "    \n",
+                "    smote = SMOTE(random_state=42)\n",
+                "    X_sm, y_sm = smote.fit_resample(X_scaled, y)\n",
+                "    \n",
+                "    X_train, X_test, y_train, y_test = train_test_split(X_sm, y_sm, test_size=0.2, random_state=42)\n",
+                "    \n",
+                "    # T4 GPU Acceleration!\n",
+                "    model = xgb.XGBClassifier(tree_method='hist', device='cuda', eval_metric='mlogloss', n_estimators=200, random_state=42)\n",
+                "    model.fit(X_train, y_train)\n",
+                "    \n",
+                "    preds = model.predict(X_test)\n",
+                "    print(classification_report(y_test, preds))\n",
+                "    \n",
+                "    # Export Model Bundle\n",
+                "    joblib.dump({'model': model, 'scaler': scaler}, f'{model_name}.pkl')\n",
+                "    print(f\"Successfully saved {model_name}.pkl for offline use!\")\n",
+                "\n",
+                "# Train WESAD Stress Model\n",
+                "if not df_wesad.empty:\n",
+                "    # WESAD labels start at 1, XGBoost requires 0-indexed targets!\n",
+                "    # Shift 1, 2, 3, 4 -> 0, 1, 2, 3\n",
+                "    y_stress = df_wesad['Stress_Label'] - 1 \n",
+                "    X_stress = df_wesad[['MeanRR', 'SDNN', 'RMSSD', 'LF_HF']]\n",
+                "    train_xgboost_gpu(X_stress, y_stress, \"stress_model\")\n",
+                "\n",
+                "# Train DREAMER Emotion Model (Classifying high/low arousal as an example)\n",
+                "if not df_dreamer.empty:\n",
+                "    # Binary classification: Arousal > 3 is High (1), else Low (0)\n",
+                "    y_arousal = (df_dreamer['Arousal'] > 3).astype(int)\n",
+                "    X_emotion = df_dreamer[['MeanRR', 'SDNN', 'RMSSD']]\n",
+                "    train_xgboost_gpu(X_emotion, y_arousal, \"emotion_arousal_model\")\n"
+            ]
+        }
+    ],
+    "metadata": {
+        "kernelspec": {
+            "display_name": "Python 3",
+            "language": "python",
+            "name": "python3"
+        },
+        "language_info": {
+            "codemirror_mode": {"name": "ipython", "version": 3},
+            "file_extension": ".py",
+            "mimetype": "text/x-python",
+            "name": "python",
+            "nbconvert_exporter": "python",
+            "pygments_lexer": "ipython3",
+            "version": "3.8.10"
+        }
+    },
+    "nbformat": 4,
+    "nbformat_minor": 4
+}
+
+with open("ECG_Cloud_Training.ipynb", "w", encoding="utf-8") as f:
+    json.dump(notebook, f, indent=2)
+
+print("ECG_Cloud_Training.ipynb has been successfully generated!")

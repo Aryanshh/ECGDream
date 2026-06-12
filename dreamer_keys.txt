@@ -1,0 +1,9 @@
+DREAMER fields: ('Data', 'EEG_SamplingRate', 'ECG_SamplingRate', 'EEG_Electrodes', 'noOfSubjects', 'noOfVideoSequences', 'Disclaimer', 'Provider', 'Version', 'Acknowledgement')
+Data fields: ('Age', 'Gender', 'EEG', 'ECG', 'ScoreValence', 'ScoreArousal', 'ScoreDominance')
+Key Age -> No subfields
+Key Gender -> No subfields
+Key EEG -> No subfields
+Key ECG -> No subfields
+Key ScoreValence -> No subfields
+Key ScoreArousal -> No subfields
+Key ScoreDominance -> No subfields

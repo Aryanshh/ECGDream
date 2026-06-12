@@ -1,0 +1,10 @@
+numpy
+pandas
+matplotlib
+scikit-learn
+wfdb
+sleep-ecg
+neurokit2
+scipy
+requests
+tqdm
